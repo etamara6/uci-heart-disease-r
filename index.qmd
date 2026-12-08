@@ -1,0 +1,424 @@
+---
+title: "UCI Heart Disease Dataset"
+date: today
+bibliography: references.bib
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    code-fold: show
+    code-tools: true
+    code-overflow: wrap
+    theme: cosmo
+    embed-resources: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# Introduction
+
+Cardiovascular disease remains the leading cause of death worldwide, accounting for an estimated 17.9 million deaths per year according to the World Health Organisation [@who_cvd_factsheet]. Early identification of individuals at elevated risk is critical for preventive medicine and public health policy.
+
+This project analyses the **UCI Heart Disease Dataset** [@sony_heart_data], which aggregates clinical records from four hospitals across the United States, Hungary, and Switzerland. The dataset contains 920 patient observations with 16 clinical and demographic variables, providing a rich basis for exploring which physiological and lifestyle factors are most strongly associated with the presence and severity of heart disease.
+
+**Research questions addressed in this study:**
+
+1.  How do blood pressure categories relate to cholesterol levels and age distribution across the patient cohort?
+2.  Which exercise-test biomarkers (maximum heart rate, ST depression) most clearly distinguish patients with heart disease from healthy patients, and does this pattern hold across age groups?
+3.  Which chest pain type carries the highest disease burden, and how does exercise-induced angina vary across these categories?
+4. How do the four clinical sites differ in their patient volume and exercise-test profiles?
+
+The analysis follows an entirely **tidyverse-based workflow**, leveraging pipes (`|>`), user-defined functions, `mutate`, `filter`, `summarise`, `inner_join`, and `ggplot2` throughout.
+
+# Presentation of the Data
+
+## Loading and initial inspection
+
+```{r}
+#| label: load-dependencies
+library(tidyverse)
+```
+
+```{r}
+#| label: load-data
+# Load data set
+heart_data_raw <- read_csv("heart_disease_uci.csv")
+heart_data_raw
+```
+
+## Viewing Data Frame Head
+
+The first rows show a mix of numeric variables (age, chol, trestbps), logical variables (fbs, exang), and character variables (sex, cp, dataset), confirming the need for type conversion and cleaning before analysis.
+
+```{r}
+#| label: data-head
+heart_data_raw |> 
+  head()
+```
+
+```{r}
+#| label: data-dictionary
+# Display a variable dictionary: column name, R type, measurement unit, description
+  tibble(
+  Column   = names(heart_data_raw),
+  Type     = map_chr(heart_data_raw, ~ class(.x)[1]),
+  Unit     = c("—", "years", "—", "—", "—", "mm Hg", "mg/dl", "—",
+               "—", "bpm", "—", "mm", "—", "vessels (0–3)", "—", "0–4"),
+  Description = c(
+    "Unique patient identifier",
+    "Patient age at time of examination",
+    "Biological sex (Male / Female)",
+    "Clinical site: Cleveland, Hungary, Switzerland, VA Long Beach",
+    "Chest pain type: typical angina, atypical angina, non-anginal, asymptomatic",
+    "Resting blood pressure on admission",
+    "Serum cholesterol",
+    "Fasting blood sugar > 120 mg/dl (TRUE / FALSE)",
+    "Resting ECG result: normal, ST-T wave abnormality, lv hypertrophy",
+    "Maximum heart rate achieved during exercise test",
+    "Exercise-induced angina (TRUE / FALSE)",
+    "ST depression induced by exercise relative to rest",
+    "Slope of the peak exercise ST segment",
+    "Number of major vessels coloured by fluoroscopy",
+    "Thalassemia result: normal, fixed defect, reversable defect",
+    "Heart disease severity (0 = no disease; 1–4 = increasing severity)"
+  )
+)
+```
+
+## Summary statistics
+
+```{r}
+#| label: summary-stats
+heart_data_raw |>
+  select(age, trestbps, chol, thalch, oldpeak) |>
+  summarise(across(everything(),
+    list(
+      Min    = ~ min(.x, na.rm = TRUE),
+      Mean   = ~ round(mean(.x, na.rm = TRUE), 1),
+      Median = ~ median(.x, na.rm = TRUE),
+      Max    = ~ max(.x, na.rm = TRUE),
+      NAs    = ~ sum(is.na(.x))
+    ),
+    .names = "{.col}__{.fn}"
+  )) |>
+  pivot_longer(everything(), names_to = c("Variable", "Stat"),
+               names_sep = "__") |>
+  pivot_wider(names_from = Stat, values_from = value)
+```
+
+**Observations:** Cholesterol has a notably wide range (0–603 mg/dl); values of 0 likely represent missing data recorded as zero in the original collection — this is physiologically impossible and will be recoded to `NA` in the cleaning step. Resting blood pressure shows the same issue. Maximum heart rate (`thalch`) and ST depression (`oldpeak`) have no missing values, making them the most complete exercise-test variables in the dataset.
+
+# Transformation of Data
+
+## Data Cleaning and Feature Engineering
+
+```{r}
+#| label: cleaning
+# User-defined helper: recode zero as NA for physiological measurements
+recode_zero_na <- function(x) if_else(x == 0, NA_real_, x)
+# 1. Clean the raw data, drop exact duplicate rows
+heart_cleaned <- heart_data_raw |>
+  distinct() |> 
+  mutate(
+    chol = recode_zero_na(chol),
+    trestbps = recode_zero_na(trestbps),
+    sex = factor(sex, levels = c("Male", "Female"))
+  )
+# 2. Analytical features
+heart <- heart_cleaned |>
+  mutate(
+    has_disease = num > 0,
+    disease_label = if_else(has_disease, "Heart Disease", "No Disease"),
+    age_group = cut(age,
+                    breaks = c(0, 40, 50, 60, 70, Inf),
+                    labels = c("<40", "40–49", "50–59", "60–69", "70+"),
+                    right  = FALSE),
+    site = dataset
+  )
+
+# Print diagnostic summaries
+cat("Rows after cleaning:", nrow(heart), "\n")
+cat("Patients with disease (num > 0):", sum(heart$has_disease, na.rm = TRUE), "\n")
+cat("Proportion with disease:", round(mean(heart$has_disease, na.rm = TRUE) * 100, 1), "%\n")
+```
+
+After removing duplicate rows and recoding physiologically impossible zeros to `NA`, 920 rows remain. Approximately 55% of patients carry a positive diagnosis — far above general population rates — reflecting that all four collection sites are specialist cardiology referral centres where symptomatic or at-risk individuals are over-represented. The binary `has_disease` flag, the ordered `age_group` factor, and the human-readable `disease_label` column are engineered here and reused throughout all subsequent transformations and plots.
+
+## Blood Pressure Categories and Cholesterol Profile
+
+```{r}
+#| label: transformation-1
+# User-defined function: classify resting BP into ACC/AHA 2017 categories
+classify_bp <- function(bps) {
+  case_when(
+    bps < 120 ~ "Normal",
+    bps >= 120 & bps < 130 ~ "Elevated",
+    bps >= 130 & bps < 140 ~ "Stage 1 Hypertension",
+    bps >= 140 ~ "Stage 2 Hypertension",
+    TRUE ~ NA_character_
+  )
+}
+# Apply classification and summarise by BP category
+bp_summary_table <- heart |> 
+  filter(!is.na(trestbps) & !is.na(chol)) |> 
+  mutate(
+    bp_category = classify_bp(trestbps),
+    bp_category = fct_relevel(bp_category, "Normal", "Elevated", "Stage 1 Hypertension", "Stage 2 Hypertension")
+  ) |> 
+  summarise(
+    patient_count = n(),
+    mean_cholesterol = round(mean(chol, na.rm = TRUE), 1),
+    median_age = round(median(age, na.rm = TRUE), 1),
+    .by = bp_category
+  ) |> 
+  arrange(bp_category)
+ bp_summary_table
+```
+
+**Observations:** The table groups patients into four blood pressure categories following ACC/AHA 2017 clinical thresholds using a user-defined `classify_bp()` function with `case_when`. The majority of patients fall in Stage 1 or Stage 2 Hypertension, which is expected given this is a cardiology-referral cohort rather than a general population sample. Mean cholesterol rises modestly across BP stages (from \~234 mg/dl in Normal to \~251 mg/dl in Stage 2), and median age increases consistently from 51 to 57 years, confirming that hypertension and age co-occur as compounding risk factors in this dataset.
+
+## Regional Comparison via Geographic Join
+
+```{r}
+#| label: transformation-2
+# Auxiliary lookup tibble with geographic metadata per clinical site
+geographic_metadata <- tibble(
+  dataset = c("Cleveland", "Hungary", "Switzerland", "VA Long Beach"),
+  country = c("United States", "Hungary", "Switzerland", "United States"),
+  region = c("North America", "Central Europe", "Western Europe", "North America")
+)
+
+# Join with heart data and summarise exercise-test metrics by region
+regional_cardiac_table <- heart |> 
+  inner_join(geographic_metadata, by = "dataset") |> 
+  filter(!is.na(thalch) & !is.na(oldpeak)) |> 
+  summarise(
+    sample_size = n(),
+    avg_max_heart_rate = round(mean(thalch, na.rm = TRUE), 1),
+    avg_st_depression  = round(mean(oldpeak, na.rm = TRUE), 2),
+    .by = c(country, region)
+  ) |> 
+  arrange(desc(sample_size))
+
+regional_cardiac_table
+```
+
+**Observations:** This table is produced by enriching the main dataset with geographic context via `inner_join`, linking each patient record to a country and world region. North American patients (Cleveland + VA Long Beach combined) form the largest group (556 patients) with an average maximum heart rate of \~138 bpm. Western European patients from Switzerland show the lowest average max heart rate (\~129 bpm), which may reflect a sicker or older referral population, or differences in how the exercise test was terminated across sites. ST depression is broadly similar across all three regions (0.87–1.06 mm), suggesting that this metric is less sensitive to site-specific collection practices than max heart rate.
+
+## Disease Profile by Chest Pain Type
+
+```{r}
+#| label: transformation-3
+# Reusable function using tidy evaluation (embrace {{ }}) to group by any column
+summarise_disease_profiles <- function(data, group_col) {
+  data |> 
+    filter(has_disease & !is.na({{ group_col }})) |> 
+    summarise(
+      confirmed_cases    = n(),
+      avg_age = round(mean(age, na.rm = TRUE), 1),
+      angina_proportion  = round(mean(as.numeric(exang == TRUE), na.rm = TRUE), 2),
+      .by = {{ group_col }}
+    ) |> 
+    arrange(desc(confirmed_cases))
+}
+# Run function grouping by chest pain type
+disease_profile_table <- heart |> 
+  summarise_disease_profiles(cp)
+
+disease_profile_table
+```
+
+**Observations:** This table uses a reusable user-defined function with tidy evaluation (\`{{ }}\`), allowing the grouping variable to be passed as an argument — a key feature of programmatic tidyverse pipelines. The filter restricts to confirmed disease cases only (\`has_disease == TRUE\`), so counts reflect disease burden within each chest pain type. Asymptomatic patients account for the most confirmed cases (304) despite reporting no chest pain — a well-known clinical paradox called \*silent ischaemia\*. They also show the highest exercise-induced angina proportion (\~0.75), revealing that while they do not perceive resting pain, the disease still manifests clearly under physical stress. Typical angina patients have the youngest average age (51.8 years), consistent with more classical symptom presentation prompting earlier referral and diagnosis.
+
+## Biomarker summary by disease status and age group
+
+```{r}
+#| label: transformation-4
+# Summarise key biomarkers split by age group and disease status
+heart |>
+  filter(!is.na(chol), !is.na(trestbps), !is.na(thalch)) |>
+  group_by(age_group, disease_label) |>
+  summarise(
+    n              = n(),
+    mean_chol      = round(mean(chol),     1),
+    mean_bp        = round(mean(trestbps), 1),
+    mean_max_hr    = round(mean(thalch),   1),
+    mean_st_dep    = round(mean(oldpeak, na.rm = TRUE), 2),
+    .groups        = "drop"
+  )
+```
+
+**Observations:** A consistent pattern emerges across every age group: patients with heart disease achieve a lower mean maximum heart rate and exhibit greater mean ST depression than healthy patients. For example, in the 50–59 age band, disease patients average \~139 bpm versus \~158 bpm for healthy patients — a gap of nearly 20 bpm. Cholesterol and resting blood pressure differences between disease and no-disease groups are much smaller and inconsistent across age bands, reinforcing that exercise-test metrics are far stronger discriminators of disease status than resting biomarkers alone.
+
+# Exploratory Data Analysis
+
+## Blood Pressure Categories and Cholesterol Profile
+
+```{r}
+#| label: plot-bp-cholesterol
+#| fig-cap: "Figure 1 — Cholesterol distribution across blood pressure categories"
+
+heart |>
+  filter(!is.na(trestbps), !is.na(chol)) |>
+  mutate(
+    bp_category = classify_bp(trestbps),
+    bp_category = fct_relevel(bp_category, "Normal", "Elevated",
+                              "Stage 1 Hypertension", "Stage 2 Hypertension")
+  ) |>
+  filter(!is.na(bp_category)) |>
+  ggplot(aes(x = bp_category, y = chol, fill = bp_category)) +
+  geom_violin(alpha = 0.6, trim = FALSE) +
+  geom_boxplot(width = 0.15, outlier.alpha = 0.4, fill = "white") +
+  scale_fill_brewer(palette = "Oranges") +
+  labs(
+    title = "Cholesterol distribution by blood pressure category",
+    x     = "Blood pressure category",
+    y     = "Serum cholesterol (mg/dl)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    legend.position = "none",
+    axis.text.x     = element_text(angle = 15, hjust = 1),
+    plot.title      = element_text(face = "bold")
+  )
+
+```
+
+**Observations:** The violin plot reveals that cholesterol distributions are broadly similar across BP categories — the rise in mean cholesterol visible in Table 1 is modest relative to the within-group spread. The wide, flat violin shapes indicate high variability at every hypertension stage, meaning blood pressure alone is a poor predictor of individual cholesterol level. The Stage 2 group contains the most extreme high-cholesterol outliers, visible as the violin tails extending above 500 mg/dl. This plot was chosen over a simple boxplot to show the full shape of each distribution, including the right-skewed tail that means alone cannot convey.
+
+## Regional Comparison via Geographic Join
+
+```{r}
+#| label: plot-regional
+#| fig-cap: "Figure 2 — Exercise test performance by clinical site and disease status"
+
+heart |>
+  inner_join(
+    tibble(
+      dataset = c("Cleveland", "Hungary", "Switzerland", "VA Long Beach"),
+      country = c("United States", "Hungary", "Switzerland", "United States")
+    ),
+    by = "dataset"
+  ) |>
+  filter(!is.na(thalch), !is.na(oldpeak)) |>
+  ggplot(aes(x = thalch, y = oldpeak,
+             colour = disease_label, shape = disease_label)) +
+  geom_point(alpha = 0.4, size = 1.8) +
+  geom_smooth(method = "lm", se = TRUE, linewidth = 1) +
+  facet_wrap(~ dataset, nrow = 2) +
+  scale_colour_manual(
+    values = c("Heart Disease" = "#c0392b", "No Disease" = "#2980b9"),
+    name   = NULL
+  ) +
+  scale_shape_manual(values = c(16, 17), name = NULL) +
+  labs(
+    title    = "Exercise test performance by clinical site",
+    subtitle = "Max heart rate vs. ST depression, split by disease status",
+    x = "Maximum heart rate achieved (bpm)",
+    y = "ST depression (mm)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top",
+        strip.text      = element_text(face = "bold"),
+        plot.title      = element_text(face = "bold"))
+```
+
+**Observations:** Faceting by clinical site allows us to test whether the exercise-test pattern seen globally holds within each individual cohort. The separation between disease (red) and no-disease (blue) clusters is consistent across all four panels — disease patients cluster in the top-left (low max heart rate, high ST depression) at every site. Switzerland's panel is noticeably smaller and more compact, reflecting its smaller sample size, but the directional pattern is identical. The fact that the two regression lines diverge in the same way across all sites confirms that the finding is not driven by any single institution's data collection practices, strengthening the generalisability of the conclusions.
+
+## Disease Profile by Chest Pain Type
+
+```{r}
+#| label: plot-cp-disease
+#| fig-cap: "Figure 3 — Disease prevalence by chest pain type and sex"
+
+heart |>
+  filter(!is.na(cp), !is.na(sex)) |>
+  group_by(cp, sex) |>
+  summarise(
+    prevalence = mean(has_disease, na.rm = TRUE) * 100,
+    n          = n(),
+    .groups    = "drop"
+  ) |>
+  mutate(cp = fct_reorder(cp, prevalence, .desc = TRUE)) |>
+  ggplot(aes(x = cp, y = prevalence, fill = sex)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6) +
+  geom_text(aes(label = paste0(round(prevalence, 0), "%")),
+            position = position_dodge(width = 0.7),
+            vjust = -0.4, size = 3.2) +
+  scale_fill_manual(
+    values = c("Male" = "#2c7bb6", "Female" = "#d7191c"),
+    name   = "Sex"
+  ) +
+  scale_y_continuous(limits = c(0, 105),
+                     labels = scales::label_percent(scale = 1)) +
+  labs(
+    title    = "Heart disease prevalence by chest pain type",
+    subtitle = "Bars show % of patients in each group diagnosed with heart disease",
+    x        = "Chest pain type",
+    y        = "Disease prevalence (%)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(axis.text.x  = element_text(angle = 15, hjust = 1),
+        legend.position = "top",
+        plot.title   = element_text(face = "bold"))
+```
+
+**Observations:** Asymptomatic patients show the highest disease prevalence in both sexes, exceeding 70% in males — directly visualising the silent ischaemia finding from the Disease Profile table. This is the key paradox of the dataset: the chest pain category that sounds least alarming carries the highest disease burden. Non-anginal and atypical angina patients show intermediate prevalence, while typical angina patients — those with classic cardiac pain symptoms — actually have lower prevalence than asymptomatic ones, likely because classical symptoms prompt earlier referral and treatment before disease progresses. Female patients consistently show lower prevalence across all categories, partly reflecting the dataset's male-skewed composition and the historically lower referral rate of women for cardiac workup.
+
+## Biomarker Summary by Disease Status and Age Group
+
+```{r}
+#| label: plot-biomarkers
+#| fig-cap: "Figure 4 — Maximum heart rate by age group and disease status"
+
+heart |>
+  filter(!is.na(thalch), !is.na(oldpeak), !is.na(age_group)) |>
+  ggplot(aes(x = age_group, y = thalch, fill = disease_label)) +
+  geom_boxplot(outlier.alpha = 0.3, width = 0.55,
+               position = position_dodge(width = 0.7)) +
+  scale_fill_manual(
+    values = c("Heart Disease" = "#e05c5c", "No Disease" = "#5c8ee0"),
+    name   = NULL
+  ) +
+  labs(
+    title    = "Maximum heart rate by age group and disease status",
+    subtitle = "Disease patients consistently achieve lower max heart rates across all age groups",
+    x        = "Age group",
+    y        = "Maximum heart rate achieved (bpm)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "top",
+        plot.title = element_text(face = "bold"))
+```
+
+**Observations:** The gap between disease (red) and no-disease (blue) median heart rates is visible and consistent across every age group, confirming that reduced exercise capacity is a systemic feature of heart disease rather than a consequence of any single age band. Notably, the gap is present even in the youngest patients (\<40), suggesting that impaired chronotropic response during exercise is an early marker of disease. Variability (box height) is greater in younger patients for both groups, reflecting the more heterogeneous fitness levels at younger ages. This plot directly answers Research Question 2: of the biomarkers studied, maximum heart rate achieved during exercise is the single most consistent numerical discriminator between disease and non-disease patients across the lifespan.
+
+# Interpretation / Conclusion
+
+This analysis of the UCI Heart Disease Dataset examined 920 patient records across four clinical sites to identify which demographic and clinical factors are most strongly associated with heart disease. Each of the four research questions posed in the introduction can now be answered with evidence from the data.
+
+**1. Blood pressure, cholesterol, and age are interrelated risk factors.**
+
+The blood pressure categorisation table showed that most patients in this cohort fall in Stage 1 or Stage 2 Hypertension — far above what would be expected in a healthy population. Mean cholesterol rises modestly from ~234 mg/dl in the Normal category to ~251 mg/dl in Stage 2, and median age increases from 51 to 57 years across the same range. This confirms that hypertension, elevated cholesterol, and older age co-occur in this dataset rather than acting as independent risk factors. The violin plot (Figure 1) further showed that while this trend exists, the within-group spread is large, meaning no individual BP category cleanly separates high from low cholesterol patients.
+
+**2. Exercise-test biomarkers are the strongest discriminators of disease status.**
+
+Across every age group, patients with heart disease achieved consistently lower maximum heart rates and higher ST depression values than healthy patients — a gap clearly visible in both the biomarker summary table and Figure 4. In the 50–59 age band alone, disease patients averaged \~139 bpm versus \~158 bpm for healthy patients. By contrast, mean cholesterol and resting blood pressure showed only modest and inconsistent differences between groups (Figure 1, blood pressure categories table), confirming that resting biomarkers alone are insufficient for distinguishing disease from non-disease patients. This finding supports the clinical primacy of exercise stress testing.
+
+**3. Asymptomatic chest pain carries the highest disease burden.**
+
+The disease profile table and Figure 3 together show that asymptomatic patients have the highest disease prevalence of any chest pain group, exceeding 70% in male patients. Combined with their high exercise-induced angina proportion (\~75%), this reveals the phenomenon of *silent ischaemia* — patients who do not perceive resting chest pain but whose cardiovascular system shows clear signs of disease under physical stress. This is a clinically important finding: the absence of reported symptoms cannot be used as a criterion for low cardiac risk.
+
+**4. Clinical sites differ in volume and exercise-test profiles, but not in direction.**
+
+The geographic join and Figure 2 showed that while Switzerland's cohort is smaller and North America's is largest, the fundamental relationship between exercise test performance and disease status holds consistently across all four sites. This cross-site consistency strengthens confidence that the findings reflect genuine physiological patterns rather than artefacts of any single institution's data collection.
+
+**Limitations:** Several caveats should be noted. The dataset spans multiple decades, meaning diagnostic criteria and treatment norms varied across collection periods. Variables such as \`ca\` (fluoroscopy vessels) and \`thal\` (thalassemia type) contained substantial missing values that were excluded rather than imputed. Total cholesterol is also a weak standalone predictor — LDL/HDL ratio would be more informative but is not available here. Finally, the heavily male-skewed cohort limits how confidently findings can be generalised to female patients. Future work could apply logistic regression to quantify each variable's predictive weight, or use multiple imputation to recover information from the missing \`ca\` and \`thal\` values.
+
+# References
+
+::: {#refs}
+:::
